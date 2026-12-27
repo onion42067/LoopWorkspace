@@ -28,6 +28,15 @@ jobs:
     # Check GH_PAT, sync repository, check day in month
     steps:
 
+      - name: Check runner environment
+        run: |
+          echo "Runner: $(hostname)"
+          echo "User: $(whoami)"
+          echo "OS: $(uname -a)"
+          echo "GitHub CLI:"
+          command -v gh || true
+          gh --version || true
+
       - name: Access
         id: workflow-permission
         run: |
@@ -209,7 +218,7 @@ jobs:
   build:
     name: Build
     needs: [check_status]
-    runs-on: xcode-27
+    runs-on: [self-hosted, Linux]
     permissions:
       contents: write
     outputs:

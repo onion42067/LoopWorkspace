@@ -1,0 +1,103 @@
+name: Retry Loop when GitHub has no Mac
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: loop-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Retry only a missing-runner failure
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          base="repos/$GITHUB_REPOSITORY/actions"
+          latest() {
+            gh api "$base/workflows/build_loop.yml/runs?branch=main&per_page=1" \
+              --jq '.workflow_runs[0] // empty'
+          }
+
+          run="$(latest)"
+          if [[ -z "$run" ]]; then
+            echo "No Loop runs found."
+            exit 0
+          fi
+
+          id="$(jq -er '.id' <<< "$run")"
+          attempt="$(jq -er '.run_attempt' <<< "$run")"
+
+          # Only retry a recent, manually started Loop build.
+          if ! jq -e '
+            .event == "workflow_dispatch" and
+            .status == "completed" and
+            (.conclusion == "failure" or .conclusion == "cancelled")
+          ' <<< "$run" >/dev/null; then
+            echo "Latest run is not an eligible failed manual build."
+            exit 0
+          fi
+
+          # Maximum five retries of the original run.
+          if (( attempt >= 6 )); then
+            echo "Retry limit reached. Start a new build when ready."
+            exit 0
+          fi
+
+          now="$(date -u +%s)"
+          created="$(date -u -d "$(jq -er '.created_at' <<< "$run")" +%s)"
+          updated="$(date -u -d "$(jq -er '.updated_at' <<< "$run")" +%s)"
+          if (( now - created > 172800 || now - updated < 1800 )); then
+            echo "Run is older than 48 hours or completed less than 30 minutes ago."
+            exit 0
+          fi
+
+          jobs="$(gh api "$base/runs/$id/attempts/$attempt/jobs?per_page=100")"
+          job="$(jq -c '[.jobs[] | select(.name == "Build")] |
+            if length == 1 then .[0] else empty end' <<< "$jobs")"
+          if [[ -z "$job" ]] || ! jq -e '
+            .status == "completed" and
+            .conclusion != "success" and
+            (.runner_id // 0) == 0 and
+            ((.steps // []) | length) == 0
+          ' <<< "$job" >/dev/null; then
+            echo "Build ran, was skipped, or cannot be verified. No retry."
+            exit 0
+          fi
+
+          # Confirm the exact GitHub runner-acquisition error.
+          check="$(jq -er '.check_run_url | split("/") | last' <<< "$job")"
+          [[ "$check" =~ ^[0-9]+$ ]]
+          annotations="$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$check/annotations?per_page=100")"
+          if ! jq -e 'any(.[]; (.message // "") |
+            contains("The job was not acquired by Runner of type hosted"))' \
+            <<< "$annotations" >/dev/null; then
+            echo "Missing-runner annotation not found. No retry."
+            exit 0
+          fi
+
+          # Stop if a new run or manual rerun appeared during this check.
+          current="$(latest)"
+          if [[ -z "$current" ]] || ! jq -e \
+            --argjson id "$id" --argjson attempt "$attempt" '
+              .id == $id and .run_attempt == $attempt and .status == "completed"
+            ' <<< "$current" >/dev/null; then
+            echo "Run changed; not retrying."
+            exit 0
+          fi
+
+          job_id="$(jq -er '.id' <<< "$job")"
+          echo "Retrying Build job of run $id (retry $attempt of 5)."
+          gh api --method POST "$base/jobs/$job_id/rerun"
